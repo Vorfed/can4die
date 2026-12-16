@@ -11,6 +11,9 @@ YELLOW=''
 CYAN=''
 NC='' # No Color
 
+# Persistent config file for user preferences (color toggle)
+CONFIG_FILE="$HOME/.can4dierc"
+
 function apply_colors() {
     if [ "$COLORS_ENABLED" -eq 1 ]; then
         RED='\033[0;31m'
@@ -27,17 +30,18 @@ function apply_colors() {
     fi
 }
 
-function save_color_preference() {
-    local script_path="${BASH_SOURCE[0]}"
-    if [ -f "$script_path" ] && [ -w "$script_path" ]; then
-        local match
-        match=$(grep -b -m 1 '^COLORS_ENABLED=[01]$' "$script_path" 2>/dev/null)
-        if [ -n "$match" ]; then
-            local line_offset="${match%%:*}"
-            local val_offset=$((line_offset + 15))
-            printf '%s' "$COLORS_ENABLED" | dd of="$script_path" bs=1 seek="$val_offset" count=1 conv=notrunc 2>/dev/null
+function load_color_preference() {
+    if [ -f "$CONFIG_FILE" ]; then
+        local saved
+        saved=$(grep -m 1 '^COLORS_ENABLED=' "$CONFIG_FILE" 2>/dev/null | cut -d= -f2)
+        if [[ "$saved" == "0" || "$saved" == "1" ]]; then
+            COLORS_ENABLED="$saved"
         fi
     fi
+}
+
+function save_color_preference() {
+    echo "COLORS_ENABLED=$COLORS_ENABLED" > "$CONFIG_FILE" 2>/dev/null
 }
 
 function toggle_colors() {
@@ -55,11 +59,12 @@ function toggle_colors() {
     sleep 1
 }
 
+load_color_preference
 apply_colors
 
 # Settings
 IFACE="can0"
-GLOBAL_DLC=8
+DOS_DLC=8
 LAST_BITRATE=500000
 declare -A BG_TASKS
 
@@ -74,13 +79,13 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 # Check required tools
-command -v ip >/dev/null 2>&1 || { 
-    echo -e "${RED}[!] 'iproute2' (ip command) is required but not installed. Aborting.${NC}"; 
-    exit 1; 
+command -v ip >/dev/null 2>&1 || {
+    echo -e "${RED}[!] 'iproute2' (ip command) is required but not installed. Aborting.${NC}";
+    exit 1;
 }
-command -v cansend >/dev/null 2>&1 || { 
-    echo -e "${RED}[!] 'can-utils' is required but not installed. Please run: apt install can-utils${NC}"; 
-    exit 1; 
+command -v cansend >/dev/null 2>&1 || {
+    echo -e "${RED}[!] 'can-utils' is required but not installed. Please run: apt install can-utils${NC}";
+    exit 1;
 }
 
 # Bring can0 up at 500k on startup
@@ -101,7 +106,7 @@ function get_iface_status() {
             # Fallback if grep -P is not supported
             bitrate=$(echo "$status" | grep "bitrate" | awk '{print $2}')
         fi
-        
+
         if [ -n "$bitrate" ]; then
             echo -e "${GREEN}UP (${bitrate} bps)${NC}"
         else
@@ -116,10 +121,10 @@ function show_banner() {
     clear
     echo -e "${CYAN}"
     cat << "EOF"
-  ____    _    _   _ _  _   ____ ___ _____ 
+  ____    _    _   _ _  _   ____ ___ _____
  / ___|  / \  | \ | | || | |  _ \_ _| ____|
-| |     / _ \ |  \| | || |_| | | | ||  _|  
-| |___ / ___ \| |\  |__   _| |_| | || |___ 
+| |     / _ \ |  \| | || |_| | | | ||  _|
+| |___ / ___ \| |\  |__   _| |_| | || |___
  \____/_/   \_\_| \_|  |_| |____/___|_____|
 EOF
     echo -e "${NC}"
@@ -127,7 +132,7 @@ EOF
     echo "------------------------------------------------"
     echo -e "Interface: ${CYAN}${IFACE}${NC} | Status: $(get_iface_status)"
     echo "------------------------------------------------"
-    
+
     if [ ${#BG_TASKS[@]} -gt 0 ]; then
         echo -e "${GREEN}--- Active Background Tasks ---${NC}"
         for pid in "${!BG_TASKS[@]}"; do
@@ -151,7 +156,7 @@ function generate_data_frame() {
     local mode="$2"
     local seq_hex_str="$3"
     local result=""
-    
+
     if [ "$mode" == "random" ]; then
         local rand_nib=""
         for (( i=0; i<${#pattern}; i++ )); do
@@ -176,6 +181,81 @@ function generate_data_frame() {
         done
     fi
     echo "$result"
+}
+
+# Ask the user for a DLC (0-8). Returns the chosen DLC via stdout, or
+# an empty string if empty input is allowed and given.
+function prompt_dlc() {
+    local prompt_text="$1"
+    local default_val="$2"
+    local allow_empty="$3"
+    local user_val=""
+
+    while true; do
+        read -p "$prompt_text" user_val
+        if [ -z "$user_val" ]; then
+            if [ "$allow_empty" == "yes" ]; then
+                echo ""
+                return
+            fi
+            user_val="$default_val"
+        fi
+
+        if [[ "$user_val" =~ ^[0-8]$ ]]; then
+            echo "$user_val"
+            return
+        else
+            echo -e "${RED}[!] Invalid input. Must be between 0 and 8.${NC}" >&2
+        fi
+    done
+}
+
+# Ask the user for a payload pattern that matches a known DLC.
+function prompt_pattern_for_dlc() {
+    local dlc="$1"
+    local expected_len=$((dlc * 2))
+    local pattern=""
+
+    while true; do
+        read -p "Enter Data Pattern (use . per nibble, e.g., AABBC... or AA..BB..) [empty = full fuzz]: " pattern
+        if [ -z "$pattern" ]; then
+            pattern=""
+            for ((i=0; i<dlc; i++)); do
+                pattern="${pattern}.."
+            done
+        fi
+
+        if [ ${#pattern} -ne $expected_len ]; then
+            echo -e "${RED}[!] Pattern length (${#pattern} chars) does not match DLC ($dlc -> $expected_len chars). Please try again.${NC}"
+        elif ! [[ "$pattern" =~ ^[0-9a-fA-F.]*$ ]]; then
+            echo -e "${RED}[!] Invalid pattern. Use only Hex characters (0-9, A-F) and '.' wildcards.${NC}"
+        else
+            echo "$pattern"
+            return
+        fi
+    done
+}
+
+# Ask the user for a payload pattern when no DLC has been set yet.
+# The DLC is derived from the pattern length (echoed as "pattern|dlc").
+function prompt_pattern_free() {
+    local pattern=""
+
+    while true; do
+        read -p "Enter Data Pattern (use . per nibble, e.g., AABBC... or AA..BB..): " pattern
+        if [ -z "$pattern" ]; then
+            echo -e "${RED}[!] Pattern cannot be empty when DLC is not set. Please try again.${NC}"
+        elif ! [[ "$pattern" =~ ^[0-9a-fA-F.]+$ ]]; then
+            echo -e "${RED}[!] Invalid pattern. Use only Hex characters (0-9, A-F) and '.' wildcards.${NC}"
+        elif [ $(( ${#pattern} % 2 )) -ne 0 ]; then
+            echo -e "${RED}[!] Pattern length (${#pattern} chars) must be even (2 chars per byte). Please try again.${NC}"
+        elif [ ${#pattern} -gt 16 ]; then
+            echo -e "${RED}[!] Pattern length (${#pattern} chars) exceeds maximum CAN DLC (8 bytes -> 16 chars). Please try again.${NC}"
+        else
+            echo "${pattern}|$(( ${#pattern} / 2 ))"
+            return
+        fi
+    done
 }
 
 # Fuzz CAN Bus menu
@@ -231,63 +311,26 @@ function fuzzing_engine() {
         fi
     done
 
+    # Determine DLC and payload pattern. Random fuzzing always has a DLC
+    # (default 8). Sequential fuzzing may leave DLC unset and derive it
+    # from the pattern the user types instead.
     local dlc=""
-    local user_dlc=""
-    while true; do
-        if [ "$mode" == "random" ]; then
-            read -p "Enter DLC (0-8) [8]: " user_dlc
-            user_dlc=${user_dlc:-8}
-        else
-            read -p "Enter DLC (0-8) [empty = detect from pattern]: " user_dlc
-            if [ -z "$user_dlc" ]; then
-                break
-            fi
-        fi
-
-        if [[ "$user_dlc" =~ ^[0-8]$ ]]; then
-            dlc=$user_dlc
-            break
-        else
-            echo -e "${RED}[!] Invalid input. Must be between 0 and 8.${NC}"
-        fi
-    done
-
     local pattern=""
-    while true; do
+
+    if [ "$mode" == "random" ]; then
+        dlc=$(prompt_dlc "Enter DLC (0-8) [8]: " "8" "no")
+        pattern=$(prompt_pattern_for_dlc "$dlc")
+    else
+        dlc=$(prompt_dlc "Enter DLC (0-8) [empty = detect from pattern]: " "" "yes")
         if [ -n "$dlc" ]; then
-            read -p "Enter Data Pattern (use . per nibble, e.g., AABBC... or AA..BB..) [empty = full fuzz]: " pattern
-            # Fill with '.' if user left pattern empty
-            if [ -z "$pattern" ]; then
-                for ((i=0; i<$dlc; i++)); do
-                    pattern="${pattern}.."
-                done
-            fi
-            
-            # Check pattern length matches DLC (2 hex chars per byte)
-            local expected_len=$((dlc * 2))
-            if [ ${#pattern} -ne $expected_len ]; then
-                echo -e "${RED}[!] Pattern length (${#pattern} chars) does not match DLC ($dlc -> $expected_len chars). Please try again.${NC}"
-            elif ! [[ "$pattern" =~ ^[0-9a-fA-F.]*$ ]]; then
-                echo -e "${RED}[!] Invalid pattern. Use only Hex characters (0-9, A-F) and '.' wildcards.${NC}"
-            else
-                break
-            fi
+            pattern=$(prompt_pattern_for_dlc "$dlc")
         else
-            read -p "Enter Data Pattern (use . per nibble, e.g., AABBC... or AA..BB..): " pattern
-            if [ -z "$pattern" ]; then
-                echo -e "${RED}[!] Pattern cannot be empty when DLC is not set. Please try again.${NC}"
-            elif ! [[ "$pattern" =~ ^[0-9a-fA-F.]+$ ]]; then
-                echo -e "${RED}[!] Invalid pattern. Use only Hex characters (0-9, A-F) and '.' wildcards.${NC}"
-            elif [ $(( ${#pattern} % 2 )) -ne 0 ]; then
-                echo -e "${RED}[!] Pattern length (${#pattern} chars) must be even (2 chars per byte). Please try again.${NC}"
-            elif [ ${#pattern} -gt 16 ]; then
-                echo -e "${RED}[!] Pattern length (${#pattern} chars) exceeds maximum CAN DLC (8 bytes -> 16 chars). Please try again.${NC}"
-            else
-                dlc=$(( ${#pattern} / 2 ))
-                break
-            fi
+            local result
+            result=$(prompt_pattern_free)
+            pattern="${result%%|*}"
+            dlc="${result##*|}"
         fi
-    done
+    fi
 
     read -p "Enter delay between frames in ms (leave empty for max speed): " delay_ms
     local delay_sec=""
@@ -298,7 +341,7 @@ function fuzzing_engine() {
 
     echo -e "${YELLOW}[*] Starting Fuzzing on $IFACE (Press Ctrl+C to stop)${NC}"
     echo "Mode: $mode | Range: $start_id - $end_id | DLC: $dlc | Pattern: $pattern"
-    
+
     local curr_id_dec=$start_dec
     local wc_count=0
     for (( i=0; i<${#pattern}; i++ )); do
@@ -332,7 +375,7 @@ function fuzzing_engine() {
             else
                 target_id=$(printf "%03X" $rand_id_dec)
             fi
-            
+
             target_data=$(generate_data_frame "$pattern" "random" "")
         else
             local seq_hex_str=""
@@ -341,7 +384,7 @@ function fuzzing_engine() {
                 printf -v nib_hex "%X" "$n"
                 seq_hex_str="${seq_hex_str}${nib_hex}"
             done
-            
+
             # Format current sequential ID
             if [ $curr_id_dec -gt 2047 ]; then
                 target_id=$(printf "%08X" $curr_id_dec)
@@ -433,6 +476,28 @@ function set_can_up_500k() {
     sleep 1
 }
 
+function change_can_interface() {
+    echo -e "\n${GREEN}--- Change CAN Interface ---${NC}"
+    read -p "Enter new interface name (current: $IFACE): " new_iface
+    if [ -z "$new_iface" ]; then
+        echo -e "${YELLOW}[*] No change made.${NC}"
+        sleep 1
+        return
+    fi
+
+    IFACE="$new_iface"
+    echo -e "${YELLOW}[*] Switching to interface $IFACE (bitrate ${LAST_BITRATE})...${NC}"
+    ip link set "$IFACE" down 2>/dev/null
+    ip link set "$IFACE" type can bitrate "$LAST_BITRATE" 2>/dev/null
+    ip link set "$IFACE" up 2>/dev/null
+    if [ $? -eq 0 ]; then
+        echo -e "${GREEN}[+] Interface $IFACE is UP at ${LAST_BITRATE} bps.${NC}"
+    else
+        echo -e "${RED}[!] Could not bring $IFACE up automatically. Check that it exists (ip link show) and use option 3 to retry.${NC}"
+    fi
+    sleep 1
+}
+
 function dump_can_messages() {
     echo -e "\n${GREEN}--- Dump CAN Messages ---${NC}"
     echo -e "${YELLOW}[*] Starting candump on $IFACE. Logs will be saved to the current directory.${NC}"
@@ -470,6 +535,10 @@ function sequence_dos() {
         fi
     done
 
+    # DLC for DOS frames is configurable per run, defaulting to (and
+    # remembering) the last value used.
+    DOS_DLC=$(prompt_dlc "Enter DLC for DOS frames (0-8) [${DOS_DLC}]: " "$DOS_DLC" "no")
+
     local dos_duration=""
     while true; do
         read -p "Enter DOS duration in seconds (leave empty for continuous): " dos_duration
@@ -491,7 +560,7 @@ function sequence_dos() {
         dur_desc="${dos_duration}s"
     fi
 
-    echo -e "${YELLOW}[*] Blasting sequential DOS frames on $IFACE (ID: $target_desc | DLC: $GLOBAL_DLC | Duration: $dur_desc)...${NC}"
+    echo -e "${YELLOW}[*] Blasting sequential DOS frames on $IFACE (ID: $target_desc | DLC: $DOS_DLC | Duration: $dur_desc)...${NC}"
     echo -e "${YELLOW}[*] Press Ctrl+C to stop.${NC}"
 
     local stop_dos=0
@@ -499,10 +568,10 @@ function sequence_dos() {
 
     local rc=0
     if [ -n "$dos_duration" ]; then
-        timeout "${dos_duration}s" cangen "$IFACE" $eff_flag -g 0 -p 10 -i -I "$id_mode" -D i -L "$GLOBAL_DLC"
+        timeout "${dos_duration}s" cangen "$IFACE" $eff_flag -g 0 -p 10 -i -I "$id_mode" -D i -L "$DOS_DLC"
         rc=$?
     else
-        cangen "$IFACE" $eff_flag -g 0 -p 10 -i -I "$id_mode" -D i -L "$GLOBAL_DLC"
+        cangen "$IFACE" $eff_flag -g 0 -p 10 -i -I "$id_mode" -D i -L "$DOS_DLC"
         rc=$?
     fi
 
@@ -681,7 +750,7 @@ function background_tasks() {
             sleep "$delay_sec"
         done
     ) &
-    
+
     local pid=$!
     BG_TASKS[$pid]="$IFACE | ID: $can_id | Data: $can_data | Interval: ${interval_ms}ms"
     echo -e "${GREEN}[+] Background task started with PID $pid${NC}"
@@ -695,7 +764,7 @@ function kill_tasks() {
         sleep 2
         return
     fi
-    
+
     read -p "Enter PID to kill (or type 'all'): " kpid
     if [ "${kpid,,}" == "all" ]; then
         for pid in "${!BG_TASKS[@]}"; do
@@ -743,15 +812,16 @@ function main_menu() {
         else
             echo -e "${GREEN}[3]${NC} Turn ON CAN Interface"
         fi
-        echo -e "${GREEN}[4]${NC} Sniff CAN Bus"
-        echo -e "${GREEN}[5]${NC} Dump CAN Messages"
-        echo -e "${GREEN}[6]${NC} Replay CAN"
-        echo -e "${GREEN}[7]${NC} Fuzz CAN Bus"
-        echo -e "${GREEN}[8]${NC} DOS over CAN"
-        echo -e "${GREEN}[9]${NC} Start Background Task"
-        echo -e "${GREEN}[10]${NC} Kill Background Task(s)"
-        echo -e "${GREEN}[11]${NC} Reboot System"
-        echo -e "${GREEN}[12]${NC} Exit"
+        echo -e "${GREEN}[4]${NC} Change CAN Interface"
+        echo -e "${GREEN}[5]${NC} Sniff CAN Bus"
+        echo -e "${GREEN}[6]${NC} Dump CAN Messages"
+        echo -e "${GREEN}[7]${NC} Replay CAN"
+        echo -e "${GREEN}[8]${NC} Fuzz CAN Bus"
+        echo -e "${GREEN}[9]${NC} DOS over CAN"
+        echo -e "${GREEN}[10]${NC} Start Background Task"
+        echo -e "${GREEN}[11]${NC} Kill Background Task(s)"
+        echo -e "${GREEN}[12]${NC} Reboot System"
+        echo -e "${GREEN}[13]${NC} Exit"
         local color_status="OFF"
         if [ "$COLORS_ENABLED" -eq 1 ]; then color_status="ON"; fi
         echo -e "${GREEN}[c]${NC} Toggle Colors (${CYAN}${color_status}${NC})"
@@ -762,15 +832,16 @@ function main_menu() {
             1) set_can_up_250k ;;
             2) set_can_up_500k ;;
             3) toggle_can_iface ;;
-            4) sniff_can_bus ;;
-            5) dump_can_messages ;;
-            6) replay_can ;;
-            7) fuzzing_engine ;;
-            8) sequence_dos ;;
-            9) background_tasks ;;
-            10) kill_tasks ;;
-            11) reboot_system ;;
-            12) break ;;
+            4) change_can_interface ;;
+            5) sniff_can_bus ;;
+            6) dump_can_messages ;;
+            7) replay_can ;;
+            8) fuzzing_engine ;;
+            9) sequence_dos ;;
+            10) background_tasks ;;
+            11) kill_tasks ;;
+            12) reboot_system ;;
+            13) break ;;
             c|C) toggle_colors ;;
             *) echo -e "${RED}[!] Invalid option. Try again.${NC}"; sleep 1 ;;
         esac
