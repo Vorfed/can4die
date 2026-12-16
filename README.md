@@ -9,12 +9,13 @@ A simple Bash menu tool for working with a CAN bus on Linux. It wraps `can-utils
 ## Features
 
 - Bring the interface up/down at 250k or 500k bitrate
+- Change the CAN interface at runtime (not locked to `can0`)
 - Sniff and log CAN traffic
-- Replay a candump log
+- Replay a candump log, with live progress and the ability to resume from where you stopped
 - Random / sequential fuzzing with wildcard payload patterns
-- DoS flood via `cangen`
+- DoS flood via `cangen`, with a configurable DLC remembered between runs
 - Background tasks that send a frame on a repeating interval
-- Toggleable color output
+- Toggleable color output, saved to `~/.can4dierc`
 
 ## Requirements
 
@@ -33,17 +34,19 @@ chmod +x can4die.sh
 sudo ./can4die.sh
 ```
 
-The script brings `can0` up at 500k on start. Everything else is chosen from the menu. `Ctrl+C` stops a running action (sniff, dump, replay, fuzz, DoS) and returns to the menu.
+The script brings `can0` up at 500k on start. Everything else is chosen from the menu, including switching to a different interface. `Ctrl+C` stops a running action (sniff, dump, replay, fuzz, DoS) and returns to the menu.
 
 ## Configuration
 
-Edit these at the top of the script if needed:
+Defaults at the top of the script if you want to change them:
 
 ```bash
 IFACE="can0"
-GLOBAL_DLC=8
+DOS_DLC=8
 LAST_BITRATE=500000
 ```
+
+Color preference persists across runs in `~/.can4dierc`.
 
 ## License
 
